@@ -201,7 +201,7 @@ def metadata(cfg, paths, tags):
             out[row["SourceFile"]] = row
     missing = [p for p in paths if p not in out]
     if missing:
-        raise Stop(f"Couldn't read metadata from {plural(len(missing), 'file')}, starting with {missing[0]}. Nothing was copied.")
+        raise Stop(f"Couldn't read metadata from {plural(len(missing), 'file')}, starting with {missing[0]}. Nothing was changed.")
     return out
 
 
@@ -281,7 +281,7 @@ def do_import(cfg, args):
             if inside(os.path.realpath(other), folder) or inside(folder, os.path.realpath(other)):
                 raise Stop(f"{folder} can't be imported, because it overlaps with {other}.")
         args.card = folder
-    if args.limit:
+    if args.limit is not None:
         raise Stop("--limit only works with a folder that is already in the photo folder.")
     card = find_card(args.card)
     index = Index(cfg["state"])
@@ -462,7 +462,7 @@ def organise(cfg, args, folder, index=None, only=None):
                 if not os.path.exists(side_to) and side_to not in targets:
                     targets[side_to] = "edits"
                     moves.append({"move": side, "to": side_to, "sha": None, "locked": is_locked(side)})
-    if args.limit:
+    if args.limit is not None:
         moves = moves[:args.limit]
     if skipped:
         say(f"Leaving {plural(skipped, 'JPG')} where they are. Use --include-jpgs to sort them too.")
@@ -546,7 +546,13 @@ def lost_metadata(raw, export):
         a, b = raw.get(tag), export.get(tag)
         if a in (None, ""):
             continue
-        same = abs(float(a) - float(b)) < 1e-4 if tag.startswith("GPS") and b not in (None, "") else str(a) == str(b)
+        if tag.startswith("GPS") and b not in (None, ""):
+            try:
+                same = abs(float(a) - float(b)) < 1e-4
+            except (TypeError, ValueError):
+                same = False  # not a number we can compare; treat it as lost rather than crashing
+        else:
+            same = str(a) == str(b)
         if not same:
             lost.append(tag)
     return lost
@@ -693,7 +699,7 @@ def make_plan(cfg, args, index):
             elif not os.path.samefile(p, paths[0]):
                 moves.append({"move": p, "keep": paths[0], "sha": sha, "locked": is_locked(p)})
     moves.sort(key=lambda m: m["move"])
-    if args.limit:
+    if args.limit is not None:
         moves = moves[:args.limit]
     if kept_edits:
         say(f"Leaving {plural(kept_edits, 'duplicate')} alone because edits are saved next to them.")
@@ -721,7 +727,7 @@ def plan_only(cfg, args, index):
 
 
 def plan_and_apply(cfg, args, index):
-    if args.plan and args.limit:
+    if args.plan and args.limit is not None:
         raise Stop("--limit is for a new plan, so leave out the plan number.")
     if not args.plan:
         args.plan = make_plan(cfg, args, index)
@@ -952,8 +958,9 @@ def do_cleanup(cfg, args):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             unknown += [os.path.relpath(os.path.join(folder, n), card) for n in names
                         if not n.startswith(".") and ext(n) not in MEDIA]
-        safe = bool(on_card) and not (missing or waiting or unknown)
-        if safe:
+        card_ok = not (missing or waiting or unknown)
+        safe = card_ok  # an empty card has nothing wrong with it, even though there's nothing to format
+        if on_card and card_ok:
             say(f"Card: SAFE TO FORMAT. {plural(len(on_card) - skipped, 'file')} confirmed on the Mac and in Amazon Photos.")
             if skipped:
                 say(f"  You chose to skip {plural(skipped, 'JPG')} that will be lost, because the Mac has no copy.")
@@ -980,7 +987,7 @@ def do_cleanup(cfg, args):
                 say("  Formatting also erases from the card: " + ", ".join(extras))
 
     holding = os.path.join(cfg["state"], "removed")
-    held = [os.path.join(d, n) for d, _, names in os.walk(holding) for n in names if n != ".DS_Store"]
+    held = [os.path.join(d, n) for d, _, names in os.walk(holding) for n in names if not n.startswith(".")]
     if held:
         say(f"Reading {plural(len(held), 'removed duplicate')} and the copies you kept...")
         spare = reread(held)

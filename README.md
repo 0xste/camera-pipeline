@@ -1,33 +1,10 @@
 # Camera pipeline
 
-A single script that imports photos from a camera card, keeps them sorted and de-duplicated by
-content, and checks they're backed up before you trust the card to format. Nothing is deleted and
-nothing on the card is touched; files only move after you say yes to a plan, or run `undo`.
-
 ## Setup
 
-Needs Python 3.9+ and [ExifTool](https://exiftool.org) (`brew install exiftool` on macOS, or point
-the `exiftool` key in `config.json` at a specific binary). Then:
-
-```
-cp config.example.json config.json
-```
-
-and edit `config.json` for your own folders. See [SPEC.md](SPEC.md) for exactly how everything is
-named, moved and recorded, and [AGENTS.md](AGENTS.md) if you're an agent (or a human) about to change
-the code.
-
-### Running the tests
-
-```
-python3 -m unittest discover
-```
-
-No extra install needed — the tests use only the standard library, and run against a throwaway
-library/state under a temp folder, never anything real. A few tests that copy new files need
-ExifTool on `$PATH` and are skipped automatically if it isn't there.
-
-## Using it
+Needs Python 3.9+ and [ExifTool](https://exiftool.org) (`brew install exiftool`). Copy
+`config.example.json` to `config.json` and edit it for your own folders. See [SPEC.md](SPEC.md) for
+exact behavior and [AGENTS.md](AGENTS.md) before changing the code.
 
 Run commands from the Pictures folder with `./` in front: `cd ~/Pictures`, then `./photo import`.
 
@@ -99,7 +76,6 @@ If you don't want JPGs that are only on the card, add `--skip-jpgs`. Format the 
 - Don't format the card until `photo check` says the photos are confirmed.
 - Duplicates are matched on the full SHA-256 of the contents. The list is in `state/`. If you delete it, the next run rebuilds it, but forgets which imported photos you had removed.
 - `photo check` reads the Amazon Photos app's own records. If an app update breaks that, it says it can't confirm.
-- Folders are set in `config.json`, copied from `config.example.json`.
 
 ## License
 

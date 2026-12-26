@@ -10,7 +10,7 @@ from tests.helpers import PhotoTestCase, ns, photo, write
 class RemoveDuplicatesTests(PhotoTestCase):
     def _plan(self, index, **kwargs):
         with contextlib.redirect_stdout(io.StringIO()):
-            return photo.make_plan(self.cfg, ns(limit=None, include_locked=False, **kwargs), index)
+            return photo.make_plan(self.cfg, ns(**{"limit": None, "include_locked": False, **kwargs}), index)
 
     def _apply(self, index, plan_id, **kwargs):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -51,6 +51,14 @@ class RemoveDuplicatesTests(PhotoTestCase):
         write(self.library / "2026/09/2026-09-19_120000_dscf0001_aaaaaaaa.RAF", b"only one copy")
         index = photo.Index(self.cfg["state"])
         self.assertIsNone(self._plan(index))
+
+    def test_limit_zero_means_zero_not_unlimited(self):
+        # there IS a duplicate here, but --limit 0 must plan none of it - not "no limit"
+        content = b"same bytes everywhere"
+        write(self.library / "2026/09/dup_a.RAF", content)
+        write(self.library / "100_FUJI/dup_b.RAF", content)
+        index = photo.Index(self.cfg["state"])
+        self.assertIsNone(self._plan(index, limit=0))
 
     def test_apply_refuses_a_plan_whose_files_changed(self):
         content = b"same bytes everywhere"

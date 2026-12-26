@@ -171,7 +171,7 @@ These hold across every command, not just the ones above:
 |---|---|
 | `library` | the sorted photo folder (e.g. `~/Pictures/fuji`) |
 | `exports` | where Lightroom exports JPGs with metadata |
-| `state` | where `photo` keeps its own data (see below) |
+| `state` | where `photo` keeps its own data (see below) — must be on the same filesystem as `library`, since every move is a hardlink |
 | `exiftool` | path to the `exiftool` binary, or just `"exiftool"` to use `$PATH` |
 | `amazon` | the folder holding Amazon Photos' `*-cloud.db` |
 
