@@ -1,6 +1,8 @@
-state/
+state/*
+!state/.gitkeep
 exiftool/
 config.json
 __pycache__/
 *.pyc
 .DS_Store
+.pytest_cache/

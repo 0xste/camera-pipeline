@@ -60,8 +60,19 @@ sign the change is too big, not that the tool needs restructuring first.
 
 ## Testing
 
-There's no automated test suite yet. If you add one, put it under `tests/`, drive it against a
-scratch config exactly as described above (never the real library), and cover at minimum: naming
-collisions (`name_candidates`), the plan → apply → undo round trip, and that `audit` reports zero
-problems on a library `import` just sorted. Until then, the manual read-only-diff check in step 3
-above is the bar a change needs to clear.
+```
+python3 -m unittest discover
+```
+
+`tests/` uses only the standard library (`unittest`) — no `pip install` needed — and every test runs
+against a scratch library/exports/state under a temp directory (`tests/helpers.PhotoTestCase`),
+never the real one. It covers naming (`new_name`, `camera_name`, `name_candidates`,
+`changed_since_import`), the fingerprint cache (`Index`), the `remove-duplicates` plan → apply → undo
+round trip, `audit` on an unsorted/duplicate library, and `import`'s duplicate detection — all without
+needing ExifTool, since none of those paths call it with a non-empty file list. The handful of tests
+that copy a genuinely new file (`tests/test_import.py::ImportCopiesNewFilesTests`) do need ExifTool on
+`$PATH` and skip themselves if it isn't there.
+
+Run this before and after any change, not just the manual read-only-diff check in step 3 above. If
+you add a command or change naming/plan behavior, add a test for it in the same commit — that's what
+keeps this file's claims about "core behavior unchanged" actually checkable instead of asserted.

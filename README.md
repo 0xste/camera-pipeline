@@ -17,6 +17,16 @@ and edit `config.json` for your own folders. See [SPEC.md](SPEC.md) for exactly 
 named, moved and recorded, and [AGENTS.md](AGENTS.md) if you're an agent (or a human) about to change
 the code.
 
+### Running the tests
+
+```
+python3 -m unittest discover
+```
+
+No extra install needed — the tests use only the standard library, and run against a throwaway
+library/state under a temp folder, never anything real. A few tests that copy new files need
+ExifTool on `$PATH` and are skipped automatically if it isn't there.
+
 ## Using it
 
 Run commands from the Pictures folder with `./` in front: `cd ~/Pictures`, then `./photo import`.

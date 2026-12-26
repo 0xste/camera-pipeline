@@ -329,8 +329,8 @@ def do_import(cfg, args):
     if new:
         say("New, not copied yet (dry run):" if args.dry_run else "New, copying:")
     for path, sha in new:
-        short, long = name_candidates(path, sha, tags[path])
-        folder, name = long if os.path.exists(os.path.join(library, *short)) else short
+        candidate, fallback = name_candidates(path, sha, tags[path])
+        folder, name = fallback if os.path.exists(os.path.join(library, *candidate)) else candidate
         final = os.path.join(library, folder, name)
         if not args.dry_run:
             prints = copy_checked(path, sha, staging, final)
