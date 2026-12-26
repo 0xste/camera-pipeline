@@ -1,0 +1,1093 @@
+#!/usr/bin/python3 -I
+"""photo - import new photos from an SD card, and check they are backed up.
+
+  photo import            copy photos you don't already have from the card
+  photo import FOLDER     sort a folder already in the photo folder into year/month, after
+                          showing the plan and asking (any other folder is copied from, like a card)
+  photo import --include-jpgs   include the camera's JPGs too (works with FOLDER too)
+  photo import --dry-run  show what would happen, change nothing (works with FOLDER too)
+  photo import --restore  also copy back photos you imported before and later removed
+  photo check             check Amazon Photos has everything, and exports kept metadata
+  photo audit             look for anything out of place, such as after moving files by hand
+  photo audit --fix       rename and re-sort what the audit found, after showing the plan and asking
+  photo find-duplicates   show photos stored more than once (--list names every file)
+  photo find DSCF1001     show every copy of a photo, by name, code or file
+
+  photo remove-duplicates plan         list exactly what would be moved out, change nothing
+  photo remove-duplicates apply        show the plan, ask, then move those files to a holding folder
+  photo remove-duplicates apply PLAN   the same for a plan you already made, without asking
+  photo cleanup                        say if the card is safe to format, and if the removed
+                                       duplicates are safe to delete. It deletes nothing itself
+  photo undo PLAN                      put back what an import FOLDER or remove-duplicates moved
+
+It never deletes a photo or changes its contents, and never writes to the card.
+Folders are set in config.json next to this file.
+"""
+import argparse, datetime, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+RAW = {".raf"}
+VIDEO = {".mov", ".mp4"}
+IMPORT = RAW | VIDEO
+MEDIA = IMPORT | {".jpg", ".jpeg", ".heic", ".hif", ".tif", ".tiff", ".png", ".dng"}
+SPARE_BYTES = 5 * 10**9  # always leave this much disk space free
+CHUNK = 4 << 20
+F_NOCACHE = 48  # macOS: read from the disk itself, not from memory
+
+
+class Stop(Exception):
+    """A problem to explain in one line."""
+
+
+REPORT = []  # everything said, so a command can also save it
+
+
+def say(text=""):
+    REPORT.append(text)
+    print(text, flush=True)
+
+
+def stamp():
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def save_report(cfg, name, extra=()):
+    folder = os.path.join(cfg["state"], "reports")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{name}-{stamp()}.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(REPORT + list(extra)) + "\n")
+    say(f"Full report: {path}")
+
+
+def ext(path):
+    return os.path.splitext(path)[1].lower()
+
+
+def plural(n, word):
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def folder_size(folder):
+    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(folder) for n in names)
+
+
+def show_space(cfg, card=None):
+    """Free space on the Mac, on the card if there is one, and what the holding folder uses."""
+    def line(label, path, spare, each, what):
+        disk = shutil.disk_usage(path)
+        room = max(0, disk.free - spare) // each if each else 0
+        say(f"  {label}: {disk.free / 1e9:.1f} GB free of {disk.total / 1e9:.0f} GB"
+            + (f", room for about {room:,} more {what}" if each else ""))
+
+    raws = [os.path.getsize(p) for p in walk(cfg["library"], RAW)]
+    say("Space left:")
+    line("Mac", cfg["library"], SPARE_BYTES, sum(raws) // len(raws) if raws else 0, "raws")
+    if card and os.stat(card).st_dev != os.stat(cfg["library"]).st_dev:
+        media = [(ext(p), os.path.getsize(p)) for p in walk(card, MEDIA - VIDEO)]
+        shots = sum(kind in RAW for kind, _ in media)
+        line("Card", card, 0, sum(size for _, size in media) // shots if shots else 0, "shots")
+    held = os.path.join(cfg["state"], "removed")
+    if os.path.isdir(held):
+        size = folder_size(held)
+        if size:
+            say(f"  Removed duplicates still use {size / 1e9:.1f} GB of the Mac, in {held}")
+
+
+def load_config():
+    path = os.environ.get("PHOTO_CONFIG") or os.path.join(HERE, "config.json")
+    with open(path) as f:
+        cfg = json.load(f)
+    return {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in cfg.items()}
+
+
+def walk(root, kinds):
+    def fail(err):
+        raise err
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if not name.startswith(".") and ext(name) in kinds:
+                yield os.path.join(folder, name)
+
+
+def fingerprint(path, copy_to=None, nocache=False):
+    """Return (sha256, md5) of a file, optionally copying it in the same pass."""
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, "rb", buffering=0) as src:
+        if nocache:
+            fcntl.fcntl(src.fileno(), F_NOCACHE, 1)
+        while True:
+            block = src.read(CHUNK)
+            if not block:
+                break
+            sha.update(block)
+            md5.update(block)
+            if copy_to:
+                copy_to.write(block)
+    return sha.hexdigest(), md5.hexdigest()
+
+
+class Index:
+    """The list of fingerprints. A file is only re-read if its size or date changed."""
+
+    def __init__(self, state):
+        os.makedirs(state, exist_ok=True)
+        self.lock = open(os.path.join(state, "lock"), "w")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("Another photo command is already running.")
+        self.db = sqlite3.connect(os.path.join(state, "fingerprints.db"))
+        self.db.execute("create table if not exists files (path text primary key, size int,"
+                        " mtime int, sha text, md5 text, place text)")
+        # every photo ever seen in the library, kept even if the file is later removed
+        self.db.execute("create table if not exists seen (sha text primary key, name text)")
+
+    def scan(self, paths, place, label):
+        """Fingerprint paths and return {path: (sha, md5)}."""
+        known = {r[0]: r[1:] for r in self.db.execute("select path,size,mtime,sha,md5 from files")}
+        result, todo = {}, []
+        for p in paths:
+            st = os.stat(p)
+            k = known.get(p)
+            if k and k[0] == st.st_size and k[1] == st.st_mtime_ns:
+                result[p] = (k[2], k[3])
+            else:
+                todo.append((p, st.st_size, st.st_mtime_ns))
+        if todo:
+            gb = sum(t[1] for t in todo) / 1e9
+            say(f"Fingerprinting {plural(len(todo), 'file')} {label} ({gb:.1f} GB)...")
+            workers = 2 if place == "card" else 6
+            with ThreadPoolExecutor(workers) as pool:
+                for n, (t, prints) in enumerate(zip(todo, pool.map(lambda t: fingerprint(t[0]), todo)), 1):
+                    self.remember(t[0], t[1], t[2], prints, place)
+                    result[t[0]] = prints
+                    if n % 100 == 0:
+                        self.db.commit()
+                        say(f"  {n:,} of {len(todo):,}")
+            self.db.commit()
+        if place == "library":
+            self.db.executemany("insert or ignore into seen values (?,?)",
+                                [(s, os.path.basename(p)) for p, (s, _) in result.items()])
+            self.db.commit()
+        return result
+
+    def moved(self, old, new):
+        """Keep a moved file's fingerprint, so it isn't read again."""
+        self.db.execute("update or replace files set path=? where path=?", (new, old))
+
+    def remember(self, path, size, mtime, prints, place):
+        self.db.execute("insert or replace into files values (?,?,?,?,?,?)",
+                        (path, size, mtime, prints[0], prints[1], place))
+
+    def seen(self):
+        return {r[0] for r in self.db.execute("select sha from seen")}
+
+
+def metadata(cfg, paths, tags):
+    """Read tags with ExifTool. Returns {path: {tag: value}}."""
+    out = {}
+    paths = list(paths)
+    for i in range(0, len(paths), 200):
+        args = "\n".join(["-j", "-n", "-charset", "filename=utf8"] + ["-" + t for t in tags] + paths[i:i + 200])
+        run = subprocess.run([cfg["exiftool"], "-@", "-"], input=args.encode(), capture_output=True)
+        try:
+            rows = json.loads(run.stdout or b"[]")
+        except ValueError:
+            rows = []
+        for row in rows:
+            out[row["SourceFile"]] = row
+    missing = [p for p in paths if p not in out]
+    if missing:
+        raise Stop(f"Couldn't read metadata from {plural(len(missing), 'file')}, starting with {missing[0]}. Nothing was copied.")
+    return out
+
+
+def find_card(given):
+    if given:
+        if not os.path.isdir(given):
+            raise Stop(f"No folder at {given}.")
+        return given
+    cards = [f"/Volumes/{v}/DCIM" for v in sorted(os.listdir("/Volumes"))
+             if not os.path.islink(f"/Volumes/{v}") and os.path.isdir(f"/Volumes/{v}/DCIM")]
+    if not cards:
+        raise Stop("No camera card found. Put the card in and try again.")
+    if len(cards) > 1:
+        raise Stop("More than one card found. Choose one with --card:\n  " + "\n  ".join(cards))
+    return cards[0]
+
+
+def new_name(path, sha, tags, code_length=8):
+    """Return (folder, file name) from capture time, original name and fingerprint."""
+    stem, suffix = camera_name(path, lower=False), os.path.splitext(path)[1]
+    m = re.match(r"(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)", str(tags.get("DateTimeOriginal", "")))
+    code = sha[:code_length]
+    if not m or m.group(1) == "0000":
+        return "undated", f"undated_{stem}_{code}{suffix}"
+    y, mo, d, h, mi, s = m.groups()
+    return f"{y}/{mo}", f"{y}-{mo}-{d}_{h}{mi}{s}_{stem}_{code}{suffix}"
+
+
+def camera_name(name, lower=True):
+    """The camera's own name for a photo (dscf1001), from either an old or a new file name."""
+    stem = os.path.splitext(os.path.basename(str(name)))[0]
+    if not lower:
+        m = re.fullmatch(r"(?:\d{4}-\d\d-\d\d_\d{6}|undated)_(.+)_[0-9a-f]{8,16}", stem)
+        return m.group(1) if m else stem
+    m = re.fullmatch(r"(?:\d{4}-\d\d-\d\d_\d{6}|undated)_(.+)_[0-9a-f]{8,16}", stem)
+    # Lightroom adds -2, -3... when two raws share a name
+    return re.sub(r"^(dscf\d{4})-\d{1,2}$", r"\1", (m.group(1) if m else stem).lower())
+
+
+def name_candidates(path, sha, tags):
+    """(folder, name) for the short fingerprint code, then the long one to fall back to on a collision."""
+    return [new_name(path, sha, tags, length) for length in (8, 16)]
+
+
+def copy_checked(src, sha, staging, final):
+    """Copy to staging, re-read it from disk, then move it into place whole."""
+    partial = os.path.join(staging, sha + ".partial")
+    with open(partial, "wb") as out:
+        read_sha, md5 = fingerprint(src, copy_to=out)
+        out.flush()
+        os.fsync(out.fileno())
+    if read_sha != sha or fingerprint(partial, nocache=True)[0] != sha:
+        os.unlink(partial)
+        raise Stop(f"{os.path.basename(src)} did not copy correctly, so it was not kept. Try again or check the card.")
+    st = os.stat(src)
+    os.utime(partial, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    os.link(partial, final)  # fails rather than overwriting an existing file
+    os.unlink(partial)
+    return sha, md5
+
+
+def do_import(cfg, args):
+    library, staging = cfg["library"], os.path.join(cfg["state"], "staging")
+    if not os.path.isdir(library):
+        raise Stop(f"The photo folder {library} is missing.")
+    if args.folder and args.card:
+        raise Stop("Give a folder or --card, not both.")
+    if args.folder:
+        folder = os.path.realpath(args.folder)
+        if not os.path.isdir(folder):
+            raise Stop(f"No folder at {args.folder}.")
+        inside = lambda a, b: a == b or a.startswith(b + "/")
+        if inside(folder, os.path.realpath(library)):
+            return organise(cfg, args, folder)
+        for other in (library, cfg["exports"], HERE, cfg["state"]):
+            if inside(os.path.realpath(other), folder) or inside(folder, os.path.realpath(other)):
+                raise Stop(f"{folder} can't be imported, because it overlaps with {other}.")
+        args.card = folder
+    if args.limit:
+        raise Stop("--limit only works with a folder that is already in the photo folder.")
+    card = find_card(args.card)
+    index = Index(cfg["state"])
+    kinds = IMPORT | {".jpg", ".jpeg"} if args.include_jpgs else IMPORT
+    os.makedirs(staging, exist_ok=True)
+    for name in os.listdir(staging):  # leftovers from an interrupted import
+        if name.endswith(".partial"):
+            os.unlink(os.path.join(staging, name))
+
+    have = {}
+    for p, (sha, _) in sorted(index.scan(walk(library, kinds), "library", "already on the Mac").items()):
+        have.setdefault(sha, []).append(p)
+    on_card = index.scan(walk(card, kinds), "card", "on the card")
+    removed_before = index.seen() - set(have)
+
+    new, already, removed, taken = [], [], [], {}
+    for path, (sha, _) in on_card.items():
+        if sha in have:
+            already.append((path, [short(cfg, p) for p in have[sha]]))
+        elif sha in taken:
+            already.append((path, [os.path.relpath(taken[sha], card) + " on the card"]))
+        elif sha in removed_before and not args.restore:
+            removed.append(path)
+        else:
+            taken[sha] = path
+            new.append((path, sha))
+
+    say(f"Card: {plural(len(on_card), 'raw, video or JPG file' if args.include_jpgs else 'raw or video file')}. Duplicates: {len(already):,}. New: {len(new):,}.")
+    if already:
+        say("Duplicates, not copied:")
+        for path, copies in already:
+            say(f"  {os.path.relpath(path, card)} = {', '.join(copies)}")
+    size = sum(os.path.getsize(p) for p, _ in new)
+    free = shutil.disk_usage(library).free
+    if new and free < size + SPARE_BYTES:
+        show_space(cfg, card)
+        raise Stop(f"The new photos need {size / 1e9:.1f} GB, and the Mac has {free / 1e9:.1f} GB free. "
+                   f"{SPARE_BYTES / 1e9:.0f} GB is always kept spare. Nothing was copied.")
+    if new:
+        say(f"The new photos need {size / 1e9:.1f} GB. The Mac has {free / 1e9:.1f} GB free, "
+            f"and will have about {(free - size) / 1e9:.1f} GB afterwards.")
+
+    tags = metadata(cfg, [p for p, _ in new], ["DateTimeOriginal"])
+    folders, undated = {}, 0
+    if new:
+        say("New, not copied yet (dry run):" if args.dry_run else "New, copying:")
+    for path, sha in new:
+        short, long = name_candidates(path, sha, tags[path])
+        folder, name = long if os.path.exists(os.path.join(library, *short)) else short
+        final = os.path.join(library, folder, name)
+        if not args.dry_run:
+            prints = copy_checked(path, sha, staging, final)
+            st = os.stat(final)
+            index.remember(final, st.st_size, st.st_mtime_ns, prints, "library")
+            index.db.execute("insert or ignore into seen values (?,?)", (sha, name))
+            index.db.commit()
+        say(f"  {os.path.relpath(path, card)} -> {short(cfg, final)}")
+        folders[folder] = folders.get(folder, 0) + 1
+        undated += folder == "undated"
+
+    if new and not args.dry_run:
+        say(f"Copied and checked {plural(len(new), 'file')} ({size / 1e9:.1f} GB):")
+        for folder, n in sorted(folders.items()):
+            say(f"  {os.path.join(library, folder)}  {n:,}")
+    if undated:
+        say(f"{plural(undated, 'file')} with no capture time {'would go' if args.dry_run else 'went'} in the 'undated' folder.")
+    if removed:
+        say(f"Skipped {plural(len(removed), 'file')} you imported before and later removed from the Mac. Use --restore to copy them again:")
+        for path in removed:
+            say(f"  {os.path.relpath(path, card)}")
+    others, left = {}, []
+    for folder, dirs, names in os.walk(card):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in names:
+            if not name.startswith(".") and ext(name) not in kinds:
+                kind = ext(name).lstrip(".").upper() or "other"
+                others[kind] = others.get(kind, 0) + 1
+                left.append("  " + os.path.relpath(os.path.join(folder, name), card))
+    if others:
+        say("Left on the card: " + ", ".join(f"{n:,} {k}" for k, n in sorted(others.items())) + ".")
+    twice = [c for c in have.values() if len(c) > 1]
+    if twice:
+        say(f"The photo folder already holds {plural(len(twice), 'photo')} more than once. See: photo find-duplicates")
+    show_space(cfg, card)
+    save_report(cfg, "import-dry-run" if args.dry_run else "import", ["", "Left on the card:"] + sorted(left) if left else [])
+    return 0
+
+
+def is_locked(path):
+    """True for files locked in Finder, or protected in the camera before copying."""
+    return bool(os.stat(path).st_flags & stat.UF_IMMUTABLE)
+
+
+def set_lock(path, on):
+    flags = os.stat(path).st_flags
+    os.chflags(path, flags | stat.UF_IMMUTABLE if on else flags & ~stat.UF_IMMUTABLE)
+
+
+def sidecars(path):
+    """Edit files saved next to a photo, as (path, ending to add to the photo's new name)."""
+    found = []
+    for name in (path + ".xmp", path + ".XMP"):
+        if os.path.exists(name) and not any(os.path.samefile(name, f) for f, _ in found):
+            found.append((name, os.path.splitext(path)[1] + ".xmp"))
+    if ext(path) in RAW:
+        name = os.path.splitext(path)[0] + ".xmp"
+        if os.path.exists(name):
+            found.append((name, ".xmp"))
+    return found
+
+
+def finish_interrupted(cfg, index, dry_run):
+    folder = os.path.join(cfg["state"], "plans")
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if not name.endswith(".json"):
+            continue
+        data = load_plan(cfg, name[:-5])
+        if data.get("kind") != "organise" or data["status"] != "started" or data["library"] != cfg["library"]:
+            continue
+        waiting = sum(os.path.exists(m["move"]) for m in data["moves"])
+        say(f"Plan {data['plan']} was interrupted with {plural(waiting, 'file')} still to move.")
+        if dry_run or not agreed("Finish it now?"):
+            raise Stop(f"Finish that plan first, or put it back with: photo undo {data['plan']}")
+        carry_out(cfg, data, index)
+        say(f"Finished plan {data['plan']}.")
+
+
+SORTED = re.compile(r"(?:\d{4}/\d\d|undated)(?:/|$)")
+
+
+def changed_since_import(path, sha):
+    """True if the code in a new-style name no longer matches the contents."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = re.fullmatch(r"(?:\d{4}-\d\d-\d\d_\d{6}|undated)_.+_([0-9a-f]{8}|[0-9a-f]{16})", stem)
+    return bool(m) and not sha.startswith(m.group(1))
+
+
+def organise(cfg, args, folder, index=None, only=None):
+    """Move a folder that is already in the library into year/month, by plan."""
+    # use the library's own spelling, so paths match the fingerprint list
+    library = cfg["library"].rstrip("/")
+    folder = os.path.normpath(os.path.join(library, os.path.relpath(folder, os.path.realpath(library))))
+    index = index or Index(cfg["state"])
+    finish_interrupted(cfg, index, args.dry_run)
+    kinds = MEDIA if args.include_jpgs else IMPORT
+    files = index.scan(walk(folder, kinds), "library", f"in {short(cfg, folder)}")
+    if only is not None:
+        files = {p: prints for p, prints in files.items() if p in only}
+    skipped = sum(1 for p in walk(folder, MEDIA - kinds) if not SORTED.match(os.path.relpath(p, library)))
+    changed = [p for p, (sha, _) in files.items() if changed_since_import(p, sha)]
+    for p in changed:
+        del files[p]
+    if changed:
+        say(f"Leaving {plural(len(changed), 'file')} whose contents changed since import. See: photo audit")
+    tags = metadata(cfg, files, ["DateTimeOriginal"])
+    moves, twins, locked, in_place, targets, undated = [], [], [], 0, {}, 0
+    for path in sorted(files):
+        sha = files[path][0]
+        original = camera_name(path, lower=False) + os.path.splitext(path)[1]
+        for where, name in name_candidates(original, sha, tags[path]):
+            to = os.path.join(library, where, name)
+            taken = targets.get(to) or (fingerprint(to)[0] if to != path and os.path.exists(to) else None)
+            if taken in (None, sha):
+                break
+        if to == path:
+            in_place += 1
+            targets[to] = sha
+        elif taken:
+            twins.append((path, to))
+        elif not args.include_locked and any(is_locked(p) for p in [path] + [side for side, _ in sidecars(path)]):
+            locked.append(path)
+        else:
+            targets[to] = sha
+            undated += where == "undated"
+            moves.append({"move": path, "to": to, "sha": sha, "locked": is_locked(path)})
+            for side, ending in sidecars(path):
+                side_to = os.path.splitext(to)[0] + ending
+                if not os.path.exists(side_to) and side_to not in targets:
+                    targets[side_to] = "edits"
+                    moves.append({"move": side, "to": side_to, "sha": None, "locked": is_locked(side)})
+    if args.limit:
+        moves = moves[:args.limit]
+    if skipped:
+        say(f"Leaving {plural(skipped, 'JPG')} where they are. Use --include-jpgs to sort them too.")
+    if in_place:
+        say(f"{plural(in_place, 'file')} already in the right place.")
+    if twins:
+        say(f"Leaving {plural(len(twins), 'duplicate')} where they are, because the same photo is already sorted. See: photo remove-duplicates plan")
+        for path, to in twins:
+            say(f"  {short(cfg, path)} = {short(cfg, to)}")
+    if locked:
+        say(f"Leaving {plural(len(locked), 'locked file')} where they are. Use --include-locked to sort them too (they stay locked):")
+        for path in locked:
+            say(f"  {short(cfg, path)}")
+    if not moves:
+        say("Nothing to move.")
+        return 0
+    plan = stamp()
+    say(f"Plan {plan}: move and rename {plural(len(moves), 'file')} from {short(cfg, folder)}.")
+    for m in moves:
+        say(f"  {short(cfg, m['move'])} -> {short(cfg, m['to'])}{'  (locked)' if m['locked'] else ''}")
+    totals = {}
+    for m in moves:
+        totals[os.path.dirname(m["to"])] = totals.get(os.path.dirname(m["to"]), 0) + 1
+    say("In total:")
+    for where, n in sorted(totals.items()):
+        say(f"  {short(cfg, where)}  {n:,}")
+    if undated:
+        say(f"{plural(undated, 'file')} with no capture time would go in the 'undated' folder.")
+    show_space(cfg)
+    save_report(cfg, "audit-fix-plan" if only is not None else "import-folder-plan")
+    if args.dry_run:
+        say("Nothing has changed (dry run).")
+        return 0
+    if not agreed("Move and rename these files?"):
+        say("\nNothing has changed.")
+        return 0
+    data = {"plan": plan, "kind": "organise", "library": cfg["library"], "status": "planned", "moves": moves}
+    for m in moves:
+        if not os.path.isfile(m["move"]) or os.path.exists(m["to"]):
+            raise Stop(f"{short(cfg, m['move'])} changed since the plan was made. Nothing was moved. Try again.")
+    carry_out(cfg, data, index)
+    say(f"Moved {plural(len(moves), 'file')}.")
+    left = sum(len(names) for _, _, names in os.walk(folder))
+    if left and folder != library:
+        say(f"{short(cfg, folder)} still holds {plural(left, 'file')}, including hidden ones. The folder was not removed.")
+    save_report(cfg, "import-folder")
+    say(f"To put them back: photo undo {plan}")
+    return 0
+
+
+def amazon_fingerprints(cfg):
+    """MD5s the Amazon Photos app lists as stored in the cloud, or None if unreadable."""
+    try:
+        found = [f for f in os.listdir(cfg["amazon"]) if f.endswith("-cloud.db")]
+        if len(found) != 1:
+            return None
+        db = sqlite3.connect("file:" + os.path.join(cfg["amazon"], found[0]).replace(" ", "%20") + "?mode=ro", uri=True)
+        try:
+            prints = {r[0].lower() for r in db.execute(
+                "select content_md5 from nodes where status='AVAILABLE' and content_md5 is not null")}
+        finally:
+            db.close()
+        return prints or None
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def show(paths, limit=20):
+    for p in paths[:limit]:
+        say(f"    {p}")
+    if len(paths) > limit:
+        say(f"    ...and {len(paths) - limit:,} more")
+
+
+KEEP = ["DateTimeOriginal", "Make", "Model", "LensModel", "GPSLatitude", "GPSLongitude"]
+
+
+def lost_metadata(raw, export):
+    lost = []
+    for tag in KEEP:
+        a, b = raw.get(tag), export.get(tag)
+        if a in (None, ""):
+            continue
+        same = abs(float(a) - float(b)) < 1e-4 if tag.startswith("GPS") and b not in (None, "") else str(a) == str(b)
+        if not same:
+            lost.append(tag)
+    return lost
+
+
+def do_check(cfg, args):
+    index = Index(cfg["state"])
+    library = index.scan(walk(cfg["library"], MEDIA), "library", "in the photo folder")
+    exports = index.scan(walk(cfg["exports"], MEDIA), "exports", "in the exports folder")
+    problems = False
+
+    cloud = amazon_fingerprints(cfg)
+    if cloud is None:
+        problems = True
+        say("Amazon Photos: CAN'T CONFIRM. The app's records couldn't be read, so check in the app itself.")
+    else:
+        for label, files in (("Photo folder", library), ("Exports", exports)):
+            missing = [p for p, (_, md5) in files.items() if md5 not in cloud]
+            say(f"{label}: {len(files) - len(missing):,} of {plural(len(files), 'file')} confirmed in Amazon Photos.")
+            if missing:
+                problems = True
+                say("  Not confirmed yet (it may still be uploading):")
+                show(missing)
+
+    jpgs = [p for p in exports if ext(p) in (".jpg", ".jpeg")]
+    info = metadata(cfg, jpgs, KEEP + ["RawFileName"])
+    by_name = {}
+    for p in library:
+        if ext(p) in RAW:
+            by_name.setdefault(camera_name(p), []).append(p)
+    wanted = {camera_name(i.get("RawFileName", "")) for i in info.values()}
+    raws = metadata(cfg, [p for n in wanted for p in by_name.get(n, [])], KEEP)
+    lost, unmatched, good = [], [], 0
+    for path, tags in info.items():
+        options = [raws[p] for p in by_name.get(camera_name(tags.get("RawFileName", "")), [])]
+        # names repeat on this camera, so prefer the raw taken at the same moment
+        exact = [r for r in options if r.get("DateTimeOriginal") == tags.get("DateTimeOriginal")]
+        distinct = {json.dumps([r.get(t) for t in KEEP]) for r in options}
+        if not exact and len(distinct) != 1:
+            unmatched.append(path)
+            continue
+        gone = lost_metadata((exact or options)[0], tags)
+        if gone:
+            lost.append(f"{path}  ({', '.join(gone)})")
+        else:
+            good += 1
+    say(f"Export metadata: {good:,} of {plural(len(jpgs), 'JPG')} match their original raw.")
+    if lost:
+        problems = True
+        say("  Lost or changed metadata (export again with All Metadata):")
+        show(lost)
+    if unmatched:
+        problems = True
+        say("  Couldn't find the original raw to compare:")
+        show(unmatched)
+    say("Some things need a look." if problems else "All good.")
+    return 1 if problems else 0
+
+
+def scan_all(cfg, index):
+    files = index.scan(walk(cfg["library"], MEDIA), "library", "in the photo folder")
+    files.update(index.scan(walk(cfg["exports"], MEDIA), "exports", "in the exports folder"))
+    return files
+
+
+def short(cfg, path):
+    """Path as shown to people: relative to the folder that holds the photo folder."""
+    parent = os.path.dirname(cfg["library"].rstrip("/"))
+    return os.path.relpath(path, parent) if path.startswith(parent + "/") else path
+
+
+def do_duplicates(cfg, args):
+    files = scan_all(cfg, Index(cfg["state"]))
+    groups = {}
+    for path in sorted(files):
+        groups.setdefault(files[path][0], []).append(path)
+    groups = [g for g in groups.values() if len(g) > 1]
+    if not groups:
+        say(f"No duplicates in {plural(len(files), 'file')}.")
+        return 0
+    extra = sum(len(g) - 1 for g in groups)
+    size = sum(os.path.getsize(g[0]) * (len(g) - 1) for g in groups)
+    say(f"{plural(len(groups), 'photo')} stored more than once: {plural(extra, 'extra copy').replace('copys', 'copies')}, {size / 1e9:.1f} GB.")
+    where = {}
+    for g in groups:
+        key = " + ".join(short(cfg, os.path.dirname(p)) for p in g)
+        where[key] = where.get(key, 0) + 1
+    for key, n in sorted(where.items(), key=lambda kv: (-kv[1], kv[0])):
+        say(f"  {n:,} in {key}")
+    if args.list:
+        for g in groups:
+            say()
+            for p in g:
+                say(f"  {short(cfg, p)}")
+    else:
+        say("Use --list to see every file.")
+    say("Nothing was deleted.")
+    return 0
+
+
+def has_sidecar(path):
+    """True if an editing app has saved edits next to this photo."""
+    return any(os.path.exists(p) for p in (path + ".xmp", os.path.splitext(path)[0] + ".xmp", path + ".XMP"))
+
+
+def plan_path(cfg, plan):
+    if not re.fullmatch(r"\d{8}-\d{6}", plan):
+        raise Stop(f"{plan} isn't a plan number. Run: photo remove-duplicates plan")
+    return os.path.join(cfg["state"], "plans", plan + ".json")
+
+
+def load_plan(cfg, plan):
+    try:
+        with open(plan_path(cfg, plan)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        raise Stop(f"There is no plan {plan}. Run: photo remove-duplicates plan")
+
+
+def save_plan(cfg, data):
+    path = plan_path(cfg, data["plan"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def make_plan(cfg, args, index):
+    files = index.scan(walk(cfg["library"], MEDIA), "library", "in the photo folder")
+    per_folder, groups = {}, {}
+    for path in sorted(files):
+        per_folder[os.path.dirname(path)] = per_folder.get(os.path.dirname(path), 0) + 1
+        groups.setdefault(files[path][0], []).append(path)
+    moves, kept_edits, locked = [], 0, 0
+    for sha, paths in groups.items():
+        # keep: one with saved edits, then one with the new naming, then the fullest folder
+        paths.sort(key=lambda p: (not has_sidecar(p), camera_name(p) == os.path.splitext(os.path.basename(p))[0].lower(),
+                                  -per_folder[os.path.dirname(p)], p))
+        for p in paths[1:]:
+            if has_sidecar(p):
+                kept_edits += 1
+            elif is_locked(p) and not args.include_locked:
+                locked += 1
+            elif not os.path.samefile(p, paths[0]):
+                moves.append({"move": p, "keep": paths[0], "sha": sha, "locked": is_locked(p)})
+    moves.sort(key=lambda m: m["move"])
+    if args.limit:
+        moves = moves[:args.limit]
+    if kept_edits:
+        say(f"Leaving {plural(kept_edits, 'duplicate')} alone because edits are saved next to them.")
+    if locked:
+        say(f"Leaving {plural(locked, 'locked duplicate')} alone. Use --include-locked to include them.")
+    if not moves:
+        say("No duplicates to remove.")
+        return None
+    plan = stamp()
+    size = sum(os.path.getsize(m["move"]) for m in moves)
+    say(f"Plan {plan}: move {plural(len(moves), 'duplicate')} ({size / 1e9:.1f} GB) out of the photo folder.")
+    for m in moves:
+        say(f"  move {short(cfg, m['move'])}   keep {short(cfg, m['keep'])}")
+    save_plan(cfg, {"plan": plan, "library": cfg["library"], "status": "planned", "moves": moves})
+    show_space(cfg)
+    save_report(cfg, "remove-duplicates-plan")
+    return plan
+
+
+def plan_only(cfg, args, index):
+    plan = make_plan(cfg, args, index)
+    if plan:
+        say(f"Nothing has changed. To go ahead: photo remove-duplicates apply {plan}")
+    return 0
+
+
+def plan_and_apply(cfg, args, index):
+    if args.plan and args.limit:
+        raise Stop("--limit is for a new plan, so leave out the plan number.")
+    if not args.plan:
+        args.plan = make_plan(cfg, args, index)
+        if not args.plan:
+            return 0
+        if not agreed("Move these files?"):
+            say(f"\nNothing has changed. To go ahead later: photo remove-duplicates apply {args.plan}")
+            return 0
+    return apply_plan(cfg, args, index)
+
+
+def move_whole(src, dst, locked=False):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if locked:
+        set_lock(src, False)
+    if not (os.path.exists(dst) and os.path.samefile(src, dst)):  # already linked if interrupted here before
+        os.link(src, dst)  # fails rather than overwriting
+    os.unlink(src)
+    if locked:
+        set_lock(dst, True)
+
+
+def agreed(question):
+    try:
+        return input(question + " Type yes to go ahead: ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def carry_out(cfg, data, index, tell=None):
+    """Do a plan's moves. The plan is saved first, so undo works even if this is interrupted."""
+    data["status"] = "started"
+    save_plan(cfg, data)
+    try:
+        for m in data["moves"]:
+            if not os.path.exists(m["move"]):  # moved before an interruption
+                if m.get("locked") and os.path.exists(m["to"]):
+                    set_lock(m["to"], True)
+                continue
+            move_whole(m["move"], m["to"], m.get("locked"))
+            index.moved(m["move"], m["to"])
+            if tell:
+                tell(m)
+    except (KeyboardInterrupt, OSError):
+        say(f"\nStopped partway. To put everything back: photo undo {data['plan']}")
+        raise
+    finally:
+        index.db.commit()
+    data["status"] = "applied"
+    save_plan(cfg, data)
+
+
+def apply_plan(cfg, args, index):
+    data = load_plan(cfg, args.plan)
+    if data.get("kind") == "organise":
+        raise Stop(f"Plan {args.plan} sorts a folder. Run photo import FOLDER again instead.")
+    if data["status"] not in ("planned", "started") or data["library"] != cfg["library"]:
+        raise Stop(f"Plan {args.plan} is already {data['status']}, or was made for another folder. Make a new plan.")
+    holding = os.path.join(cfg["state"], "removed", args.plan)
+    for m in data["moves"]:
+        m["to"] = os.path.join(holding, os.path.relpath(m["move"], cfg["library"]))
+    # re-read every file from disk first, so nothing moves if anything changed since the plan
+    todo = [m for m in data["moves"] if not os.path.exists(m["to"])]
+    say(f"Checking {plural(len(todo), 'duplicate')} against the copies being kept...")
+    paths = sorted({p for m in todo for p in (m["move"], m["keep"])})
+    gone = [p for p in paths if not os.path.isfile(p)]
+    if gone:
+        raise Stop(f"{short(cfg, gone[0])} has gone since the plan was made. Nothing more was moved. Make a new plan.")
+    with ThreadPoolExecutor(6) as pool:
+        now = dict(zip(paths, pool.map(lambda p: fingerprint(p, nocache=True)[0], paths)))
+    for m in todo:
+        if now[m["move"]] != m["sha"] or now[m["keep"]] != m["sha"] or os.path.samefile(m["move"], m["keep"]):
+            raise Stop(f"{short(cfg, m['move'])} no longer matches the plan. Nothing more was moved. Make a new plan.")
+    carry_out(cfg, data, index, lambda m: say(f"  moved {short(cfg, m['move'])}   kept {short(cfg, m['keep'])}"))
+    say(f"Moved {plural(len(todo), 'duplicate')} to {holding}")
+    show_space(cfg)
+    save_report(cfg, "remove-duplicates-apply")
+    say("They still take up space until you delete that folder yourself.")
+    say("Don't delete the matching photos in Amazon Photos: it may hold only that one copy.")
+    say(f"To put them back: photo undo {args.plan}")
+    return 0
+
+
+def undo_plan(cfg, args, index):
+    data = load_plan(cfg, args.plan)
+    if data["status"] not in ("started", "applied"):
+        raise Stop(f"Plan {args.plan} is {data['status']}, so there is nothing to put back.")
+    back = [m for m in data["moves"] if os.path.exists(m["to"])]
+    lost = [m for m in data["moves"] if not os.path.exists(m["to"]) and not os.path.exists(m["move"])]
+    clash = [m for m in back if os.path.exists(m["move"]) and not os.path.samefile(m["move"], m["to"])]
+    if clash:
+        raise Stop(f"{short(cfg, clash[0]['move'])} already exists, so nothing was put back.")
+    for m in back:
+        move_whole(m["to"], m["move"], m.get("locked"))
+        index.moved(m["to"], m["move"])
+        say(f"  put back {short(cfg, m['move'])}")
+    index.db.commit()
+    data["status"] = "undone"
+    save_plan(cfg, data)
+    say(f"Put back {plural(len(back), 'file')}.")
+    if lost:
+        say(f"{plural(len(lost), 'file')} can't be put back because they are no longer where the plan put them.")
+    return 0
+
+
+def do_audit(cfg, args):
+    index = Index(cfg["state"])
+    library = cfg["library"].rstrip("/")
+    files = index.scan(walk(library, MEDIA), "library", "in the photo folder")
+    problems = 0
+
+    def report(title, paths, advice=""):
+        nonlocal problems
+        if paths:
+            problems += len(paths)
+            say(f"{title}: {len(paths):,}{'. ' + advice if advice else ''}")
+            show(paths, len(paths) if args.list else 20)
+
+    sorted_files = {p: files[p][0] for p in files if SORTED.match(os.path.relpath(p, library))}
+    tags = metadata(cfg, sorted_files, ["DateTimeOriginal"])
+    changed, misplaced = [], []
+    for p in sorted(sorted_files):
+        sha = sorted_files[p]
+        if changed_since_import(p, sha):
+            changed.append(p)
+            continue
+        original = camera_name(p, lower=False) + os.path.splitext(p)[1]
+        if p not in [os.path.join(library, where, name) for where, name in name_candidates(original, sha, tags[p])]:
+            misplaced.append(p)
+    say(f"Sorted folders: {len(sorted_files) - len(changed) - len(misplaced):,} of {plural(len(sorted_files), 'file')} have the right name and place.")
+    report("Contents changed since import", [short(cfg, p) for p in changed],
+           "The file may be damaged or edited, so compare it with the copy in Amazon Photos. --fix leaves these alone.")
+    report("Wrong name or folder", [short(cfg, p) + ("  (locked)" if is_locked(p) else "") for p in misplaced],
+           "Fix with: photo audit --fix" + (" --include-locked" if any(map(is_locked, misplaced)) else ""))
+
+    have = {sha for sha, _ in files.values()}
+    gone = sorted(n for sha, n in index.db.execute("select sha,name from seen") if sha not in have)
+    report("Once in the photo folder, now gone from it", gone, "If you didn't mean to remove them, look in the Trash or Amazon Photos.")
+
+    orphans = []
+    for folder, dirs, names in os.walk(library):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        stems = {os.path.splitext(n)[0].lower() for n in names if ext(n) in MEDIA} | {n.lower() for n in names if ext(n) in MEDIA}
+        orphans += [short(cfg, os.path.join(folder, n)) for n in names
+                    if ext(n) == ".xmp" and not n.startswith(".") and os.path.splitext(n)[0].lower() not in stems]
+    report("Saved edits with no photo next to them", sorted(orphans))
+
+    groups = {}
+    for p in sorted(files):
+        groups.setdefault(files[p][0], []).append(p)
+    twice = [g for g in groups.values() if len(g) > 1]
+    if twice:
+        problems += len(twice)
+        flag = " --include-locked" if any(is_locked(p) for g in twice for p in g) else ""
+        say(f"Stored more than once: {plural(len(twice), 'photo')}. See: photo find-duplicates. Clear with: photo remove-duplicates apply{flag}")
+
+    unsorted = {}
+    for p in files:
+        if p not in sorted_files:
+            kinds = unsorted.setdefault(os.path.dirname(p), {})
+            kinds[ext(p)[1:].upper()] = kinds.get(ext(p)[1:].upper(), 0) + 1
+    if unsorted:
+        say("Not sorted yet (sort with photo import FOLDER):")
+        for folder, kinds in sorted(unsorted.items()):
+            say(f"    {short(cfg, folder)}  " + ", ".join(f"{n:,} {k}" for k, n in sorted(kinds.items())))
+    say(f"{plural(problems, 'thing')} to look at." if problems else "Nothing out of place.")
+    show_space(cfg)
+    save_report(cfg, "audit")
+
+    if args.fix:
+        if not misplaced:
+            say("Nothing for --fix to rename or move.")
+            return 1 if problems else 0
+        say()
+        args.include_jpgs, args.dry_run = True, False
+        return organise(cfg, args, os.path.realpath(library), index, set(misplaced))
+    return 1 if problems else 0
+
+
+def reread(paths):
+    """Fingerprint files from the disk itself, ignoring the saved list. Unreadable files give None."""
+    def one(path):
+        try:
+            return fingerprint(path, nocache=True)
+        except OSError:
+            return (None, None)
+    paths = sorted(set(paths))
+    with ThreadPoolExecutor(6) as pool:
+        return dict(zip(paths, pool.map(one, paths)))
+
+
+def do_cleanup(cfg, args):
+    """Report what is safe to clear by hand. This only reads: it never deletes or moves anything."""
+    index = Index(cfg["state"])
+    files = index.scan(walk(cfg["library"], MEDIA), "library", "in the photo folder")
+    copy_of = {}
+    for p in sorted(files):
+        copy_of.setdefault(files[p][0], p)
+    cloud = amazon_fingerprints(cfg)
+    if cloud is None:
+        say("Amazon Photos' records couldn't be read, so nothing can be confirmed as backed up.")
+    safe = True
+
+    card = args.card
+    if not card:
+        try:
+            card = find_card(None)
+        except Stop as e:
+            if "More than one" in str(e):
+                raise
+            say("Card: none in, so not checked.")
+    if card:
+        card = find_card(card)
+        on_card = index.scan(walk(card, MEDIA), "card", "on the card")
+        say(f"Reading the Mac's copies of {plural(len(on_card), 'card file')} to be sure they are intact...")
+        fresh = reread(copy_of[s] for s, _ in on_card.values() if s in copy_of)
+        missing, waiting, skipped = [], [], 0
+        for path, (sha, md5) in sorted(on_card.items()):
+            if sha not in copy_of or fresh[copy_of[sha]][0] != sha:
+                if args.skip_jpgs and ext(path) in (".jpg", ".jpeg"):
+                    skipped += 1
+                else:
+                    missing.append(os.path.relpath(path, card))
+            elif cloud is None or md5 not in cloud:
+                waiting.append(os.path.relpath(path, card))
+        unknown = []
+        for folder, dirs, names in os.walk(card):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            unknown += [os.path.relpath(os.path.join(folder, n), card) for n in names
+                        if not n.startswith(".") and ext(n) not in MEDIA]
+        safe = bool(on_card) and not (missing or waiting or unknown)
+        if safe:
+            say(f"Card: SAFE TO FORMAT. {plural(len(on_card) - skipped, 'file')} confirmed on the Mac and in Amazon Photos.")
+            if skipped:
+                say(f"  You chose to skip {plural(skipped, 'JPG')} that will be lost, because the Mac has no copy.")
+            say("  Format it in the camera.")
+        else:
+            say("Card: DON'T FORMAT YET." if on_card else "Card: no photos found on it.")
+        if missing:
+            kinds = {}
+            for p in missing:
+                kinds[ext(p)[1:].upper()] = kinds.get(ext(p)[1:].upper(), 0) + 1
+            say("  Not on the Mac, or the Mac's copy is damaged: " + ", ".join(f"{n:,} {k}" for k, n in sorted(kinds.items())))
+            show(missing, 10)
+            if all(ext(p) in (".jpg", ".jpeg") for p in missing):
+                say("  Copy them with: photo import --include-jpgs. If you don't want them: photo cleanup --skip-jpgs")
+        if waiting:
+            say(f"  Not confirmed in Amazon Photos: {len(waiting):,}")
+            show(waiting, 10)
+        if unknown:
+            say(f"  Files photo doesn't recognise: {len(unknown):,}")
+            show(unknown, 10)
+        if os.path.basename(card.rstrip("/")) == "DCIM":
+            extras = sorted(n for n in os.listdir(os.path.dirname(card.rstrip("/"))) if not n.startswith(".") and n != "DCIM")
+            if extras:
+                say("  Formatting also erases from the card: " + ", ".join(extras))
+
+    holding = os.path.join(cfg["state"], "removed")
+    held = [os.path.join(d, n) for d, _, names in os.walk(holding) for n in names if n != ".DS_Store"]
+    if held:
+        say(f"Reading {plural(len(held), 'removed duplicate')} and the copies you kept...")
+        spare = reread(held)
+        kept = reread(copy_of[s] for s, _ in spare.values() if s in copy_of)
+        unsure = [p for p, (sha, md5) in spare.items()
+                  if sha not in copy_of or kept[copy_of[sha]][0] != sha or cloud is None or md5 not in cloud]
+        if unsure:
+            safe = False
+            say(f"Removed duplicates: KEEP THEM. {len(unsure):,} of {len(held):,} have no confirmed copy on the Mac and in Amazon Photos:")
+            show([os.path.relpath(p, holding) for p in sorted(unsure)])
+        else:
+            say(f"Removed duplicates: SAFE TO DELETE. All {len(held):,} have an intact copy on the Mac and in Amazon Photos.")
+            say(f"  To delete them, move what's inside this folder to the Trash: {holding}")
+            say("  After you empty the Trash, photo undo can't put them back.")
+    else:
+        say("Removed duplicates: none.")
+    show_space(cfg, card)
+    say("Nothing was deleted: this command only checks.")
+    save_report(cfg, "cleanup")
+    return 0 if safe else 1
+
+
+def do_undo(cfg, args):
+    return undo_plan(cfg, args, Index(cfg["state"]))
+
+
+def do_remove(cfg, args):
+    index = Index(cfg["state"])
+    return {"plan": plan_only, "apply": plan_and_apply, "undo": undo_plan}[args.step](cfg, args, index)
+
+
+def do_find(cfg, args):
+    files = scan_all(cfg, Index(cfg["state"]))
+    if os.path.isfile(args.photo):
+        wanted = {fingerprint(args.photo)[0]}
+    else:
+        text = args.photo.lower()
+        is_code = re.fullmatch(r"[0-9a-f]{8,64}", text)
+        wanted = {sha for p, (sha, _) in files.items()
+                  if text in (os.path.basename(p).lower(), camera_name(p)) or (is_code and sha.startswith(text))}
+    groups = {}
+    for p in sorted(files):
+        if files[p][0] in wanted:
+            groups.setdefault(files[p][0], []).append(p)
+    if not groups:
+        say(f"No copy of {args.photo} in the photo or exports folders.")
+        return 1
+    say("1 photo found:" if len(groups) == 1 else f"{len(groups):,} different photos found:")
+    for sha, paths in groups.items():
+        say(f"  {sha[:8]}  {'1 copy' if len(paths) == 1 else str(len(paths)) + ' identical copies'}")
+        for p in paths:
+            say(f"    {short(cfg, p)}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="photo", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    imp = sub.add_parser("import", help="copy new photos from the card")
+    imp.add_argument("folder", nargs="?", help="a folder to sort into year/month, or to copy from")
+    imp.add_argument("--limit", type=int, help="with a folder: sort only this many files, for a trial run")
+    imp.add_argument("--include-jpgs", "--include-jpegs", action="store_true", help="include the camera's JPGs too, from a card or a folder")
+    imp.add_argument("--include-locked", action="store_true", help="with a folder: sort locked files too")
+    imp.add_argument("--card", help="the card's DCIM folder, if it isn't found automatically")
+    imp.add_argument("--dry-run", action="store_true", help="show what would be copied, copy nothing")
+    imp.add_argument("--restore", action="store_true", help="also copy photos you imported before and later removed")
+    sub.add_parser("check", help="check backups and export metadata")
+    dup = sub.add_parser("find-duplicates", help="show photos stored more than once")
+    dup.add_argument("--list", action="store_true", help="name every file")
+    aud = sub.add_parser("audit", help="look for anything out of place")
+    aud.add_argument("--fix", action="store_true", help="rename and re-sort what it found, after asking")
+    aud.add_argument("--include-locked", action="store_true", help="with --fix: include locked files too")
+    aud.add_argument("--limit", type=int, help="with --fix: only this many files, for a trial run")
+    aud.add_argument("--list", action="store_true", help="name every file, not just the first 20")
+    cln = sub.add_parser("cleanup", help="check what is safe to clear; deletes nothing")
+    cln.add_argument("--card", help="the card's DCIM folder, if it isn't found automatically")
+    cln.add_argument("--skip-jpgs", "--skip-jpegs", action="store_true", help="you don't want JPGs that are only on the card")
+    und = sub.add_parser("undo", help="put back what a plan moved")
+    und.add_argument("plan", help="the plan number")
+    fnd = sub.add_parser("find", help="show every copy of a photo")
+    fnd.add_argument("photo", help="a name (DSCF1001), a code (76f6b67e) or a file")
+    rem = sub.add_parser("remove-duplicates", help="move duplicates out: plan, then apply")
+    steps = rem.add_subparsers(dest="step", required=True)
+    one = steps.add_parser("plan", help="list what would be moved, change nothing")
+    two = steps.add_parser("apply", help="show the plan, ask, then carry it out")
+    two.add_argument("plan", nargs="?", help="a plan you already made (leave out to make one now)")
+    for p in (one, two):
+        p.add_argument("--limit", type=int, help="plan only this many, for a trial run")
+        p.add_argument("--include-locked", action="store_true", help="include locked files too")
+    steps.add_parser("undo", help="put a plan's files back").add_argument("plan", help="the plan number")
+    args = parser.parse_args()
+    try:
+        return COMMANDS[args.command](load_config(), args)
+    except Stop as e:
+        say(f"Stopped: {e}")
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        return 2
+    except KeyboardInterrupt:
+        say("\nStopped. Finished files are safe; run it again to carry on.")
+    except (OSError, sqlite3.Error) as e:
+        say(f"Stopped: {e}. Finished files are safe; run it again to carry on.")
+    return 2
+
+
+COMMANDS = {"import": do_import, "check": do_check, "find-duplicates": do_duplicates, "find": do_find, "undo": do_undo, "audit": do_audit, "cleanup": do_cleanup,
+            "remove-duplicates": do_remove}
+
+if __name__ == "__main__":
+    sys.exit(main())

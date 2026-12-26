@@ -1,0 +1,7 @@
+{
+  "library": "~/Pictures/fuji",
+  "exports": "~/Pictures/Lightroom Saved Photos",
+  "state": "~/Pictures/camera-pipeline/state",
+  "exiftool": "exiftool",
+  "amazon": "~/Library/Application Support/Amazon Cloud Drive"
+}
