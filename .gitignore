@@ -1,5 +1,17 @@
 state/*
 !state/.gitkeep
+!state/plans
+!state/reports
+!state/removed
+!state/staging
+state/plans/*
+state/reports/*
+state/removed/*
+state/staging/*
+!state/plans/.gitkeep
+!state/reports/.gitkeep
+!state/removed/.gitkeep
+!state/staging/.gitkeep
 exiftool/
 config.json
 __pycache__/
