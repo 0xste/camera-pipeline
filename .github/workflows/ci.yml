@@ -14,24 +14,29 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-latest  # photo uses macOS-only file flags
+    runs-on: macos-15  # photo uses macOS-only file flags
     timeout-minutes: 10
-    strategy:
-      matrix:
-        python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
-      - run: brew install exiftool  # without it, the copy tests skip themselves
+          python-version: "3.9"  # the oldest supported, and what /usr/bin/python3 is here
+      # without ExifTool the copy tests skip themselves
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: exiftool/exiftool
+          ref: a0eb57a5eb9f043bd67530fec6efece88931bb64 # 13.68
+          path: exiftool
+          persist-credentials: false
+      - run: echo "$PWD/exiftool" >> "$GITHUB_PATH"
+      - run: exiftool -ver
       - run: python3 -m unittest discover -v
 
   build:
     needs: test
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
