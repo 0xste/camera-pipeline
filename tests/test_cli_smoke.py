@@ -10,7 +10,7 @@ class CliSmokeTests(unittest.TestCase):
     def test_help_lists_every_command(self):
         result = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        for command in ("import", "check", "audit", "cleanup", "find-duplicates", "find", "remove-duplicates", "undo"):
+        for command in ("setup", "import", "check", "audit", "cleanup", "find-duplicates", "find", "remove-duplicates", "undo"):
             self.assertIn(command, result.stdout)
 
     def test_unknown_command_is_an_error(self):

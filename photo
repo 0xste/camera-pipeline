@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """photo - import new photos from an SD card, and check they are backed up.
 
+  photo setup             choose your folders, with suggestions, and write config.json
   photo import            copy photos you don't already have from the card
   photo import FOLDER     sort a folder already in the photo folder into year/month, after
                           showing the plan and asking (any other folder is copied from, like a card)
@@ -95,11 +96,120 @@ def show_space(cfg, card=None):
             say(f"  Removed duplicates still use {size / 1e9:.1f} GB of the Mac, in {held}")
 
 
+def config_path():
+    return os.environ.get("PHOTO_CONFIG") or os.path.join(HERE, "config.json")
+
+
 def load_config():
-    path = os.environ.get("PHOTO_CONFIG") or os.path.join(HERE, "config.json")
-    with open(path) as f:
-        cfg = json.load(f)
+    try:
+        with open(config_path()) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        raise Stop(f"There is no {config_path()} yet. Run: photo setup")
     return {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in cfg.items()}
+
+
+def inside(a, b):
+    """True if folder a is b, or is somewhere under it."""
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def device(path):
+    """The disk a folder is on, or will be on once it is made."""
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    return os.stat(path).st_dev
+
+
+def ask(question, default):
+    try:
+        answer = input(f"{question}\n  [{default}]: ").strip()
+    except EOFError:
+        raise Stop("Setup was not finished. Nothing was saved.")
+    # a folder dragged into Terminal arrives quoted or with backslashes
+    return answer.strip("'\"").replace("\\", "") or default
+
+
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if inside(path, home) else path
+
+
+def ask_folder(question, default, apart_from=(), same_disk_as=None):
+    """Ask until the answer is a folder that doesn't overlap the others."""
+    while True:
+        path = os.path.abspath(os.path.expanduser(ask(question, tilde(os.path.expanduser(default)))))
+        clash = [o for o in apart_from
+                 if inside(os.path.realpath(path), os.path.realpath(o)) or inside(os.path.realpath(o), os.path.realpath(path))]
+        if os.path.exists(path) and not os.path.isdir(path):
+            say("  That is a file, not a folder.")
+        elif clash:
+            say(f"  That overlaps with {tilde(clash[0])}. Choose a separate folder.")
+        elif same_disk_as and device(path) != device(same_disk_as):
+            say("  That must be on the same disk as the photo folder.")
+        else:
+            say("  Found." if os.path.isdir(path) else "  Doesn't exist yet, so it will be made.")
+            return path
+
+
+def find_exiftool(configured):
+    """The first ExifTool that runs: the configured one, then $PATH, then a copy next to this script."""
+    for choice in (configured, "exiftool", os.path.join(HERE, "exiftool", "exiftool")):
+        if choice and shutil.which(os.path.expanduser(choice)):
+            return choice
+    return None
+
+
+def do_setup(cfg, args):
+    path = config_path()
+    old = {}
+    try:
+        old = load_config()
+        say(f"Updating {path}. Press Return to keep what is in [brackets].")
+    except Stop:
+        say("Setting up. Press Return to accept the suggestion in [brackets].")
+    except ValueError:
+        say(f"{path} couldn't be read, so starting from the suggestions.")
+
+    found = find_exiftool(old.get("exiftool"))
+    while True:
+        tool = ask("\nExifTool, which reads capture times", tilde(found) if found else "not found")
+        if shutil.which(os.path.expanduser(tool)):
+            break
+        say("  That doesn't run. Install it with: brew install exiftool")
+
+    library = ask_folder("\nPhoto folder, where imports are sorted into year/month",
+                         old.get("library", "~/Pictures/fuji"))
+    exports = ask_folder("\nExports folder, where Lightroom saves JPGs",
+                         old.get("exports", "~/Pictures/Lightroom Saved Photos"), apart_from=[library])
+    state = ask_folder("\nState folder, for this tool's records and removed duplicates",
+                       old.get("state", os.path.join(HERE, "state")),
+                       apart_from=[library, exports], same_disk_as=library)
+    if old.get("state") and os.path.realpath(old["state"]) != os.path.realpath(state):
+        say(f"  Your records stay in {tilde(old['state'])}. Move them across yourself, "
+            "or undo and the list of removed photos won't carry over.")
+
+    amazon = os.path.expanduser(ask("\nAmazon Photos app data, used to confirm backups",
+                                    tilde(old.get("amazon", os.path.expanduser("~/Library/Application Support/Amazon Cloud Drive")))))
+    say("  Backup records found." if amazon_fingerprints({"amazon": amazon})
+        else "  No backup records found, so check and cleanup can't confirm backups. Everything else works.")
+
+    new = dict(old, library=library, exports=exports, state=state, exiftool=os.path.expanduser(tool), amazon=amazon)
+    new = {k: tilde(v) if isinstance(v, str) else v for k, v in new.items()}
+    say(f"\n{path}:")
+    say(json.dumps(new, indent=2))
+    if not agreed("Save this?"):
+        say("\nNothing has changed.")
+        return 0
+    for folder in (library, exports, state):
+        os.makedirs(folder, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(new, f, indent=2)
+    os.replace(path + ".tmp", path)
+    say("Saved.")
+    if args and args.command == "setup":
+        say("Next, put the card in and run: photo import --dry-run")
+    return 0
 
 
 def walk(root, kinds):
@@ -274,7 +384,6 @@ def do_import(cfg, args):
         folder = os.path.realpath(args.folder)
         if not os.path.isdir(folder):
             raise Stop(f"No folder at {args.folder}.")
-        inside = lambda a, b: a == b or a.startswith(b + "/")
         if inside(folder, os.path.realpath(library)):
             return organise(cfg, args, folder)
         for other in (library, cfg["exports"], HERE, cfg["state"]):
@@ -1046,6 +1155,7 @@ def do_find(cfg, args):
 def main():
     parser = argparse.ArgumentParser(prog="photo", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup", help="choose your folders and write config.json")
     imp = sub.add_parser("import", help="copy new photos from the card")
     imp.add_argument("folder", nargs="?", help="a folder to sort into year/month, or to copy from")
     imp.add_argument("--limit", type=int, help="with a folder: sort only this many files, for a trial run")
@@ -1080,6 +1190,10 @@ def main():
     steps.add_parser("undo", help="put a plan's files back").add_argument("plan", help="the plan number")
     args = parser.parse_args()
     try:
+        if args.command == "setup":
+            return do_setup(None, args)
+        if not os.path.exists(config_path()):  # first run
+            do_setup(None, args)
         return COMMANDS[args.command](load_config(), args)
     except Stop as e:
         say(f"Stopped: {e}")
@@ -1094,7 +1208,7 @@ def main():
 
 
 COMMANDS = {"import": do_import, "check": do_check, "find-duplicates": do_duplicates, "find": do_find, "undo": do_undo, "audit": do_audit, "cleanup": do_cleanup,
-            "remove-duplicates": do_remove}
+            "remove-duplicates": do_remove, "setup": do_setup}
 
 if __name__ == "__main__":
     sys.exit(main())

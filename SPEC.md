@@ -48,7 +48,17 @@ A path matches this scheme exactly when `audit` considers it correctly placed. `
 ## Commands
 
 All of these open `state/lock` with a non-blocking exclusive flock; only one `photo` command runs
-at a time against a given `state/` directory.
+at a time against a given `state/` directory. `setup` is the exception: it only writes the config.
+
+### `setup`
+- Also runs first, before any other command, when there is no config file. The command then carries
+  on if the config was saved, and stops (exit `2`) if not, including when there is no input to read.
+- Asks for `exiftool`, `library`, `exports`, `state` and `amazon`, suggesting the current config's
+  value, else what it detects or the defaults in `config.example.json` (`state`: next to the script).
+- Rejects an ExifTool that isn't executable, folders that overlap each other, and a `state` on a
+  different disk from `library`. Missing Amazon Photos records only warn.
+- Writes nothing (no config, no folders) until you answer `yes`. Other config keys are kept. It never
+  moves existing records when `state` changes.
 
 ### `import [FOLDER]`
 - No folder: finds exactly one `/Volumes/*/DCIM`, fingerprints the card, and copies every new raw
