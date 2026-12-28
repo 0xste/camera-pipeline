@@ -2,8 +2,9 @@
 
 ## Setup
 
-Needs Python 3.9+ and [ExifTool](https://exiftool.org) (`brew install exiftool`). Copy
-`config.example.json` to `config.json` and edit it for your own folders. See [SPEC.md](SPEC.md) for
+Needs Python 3.9+ and [ExifTool](https://exiftool.org) (`brew install exiftool`). Run
+`photo setup`: it suggests your folders, you press Return or type your own, and it writes `config.json`
+after you say `yes`. Any other command starts it for you if there is no `config.json` yet. Run it again to change anything. See [SPEC.md](SPEC.md) for
 exact behavior and [AGENTS.md](AGENTS.md) before changing the code.
 
 Run commands from the Pictures folder with `./` in front: `cd ~/Pictures`, then `./photo import`.
