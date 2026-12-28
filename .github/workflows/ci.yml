@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: macos-15  # photo uses macOS-only file flags
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"  # the oldest supported, and what /usr/bin/python3 is here
+      # without ExifTool the copy tests skip themselves
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: exiftool/exiftool
+          ref: a0eb57a5eb9f043bd67530fec6efece88931bb64 # 13.68
+          path: exiftool
+          persist-credentials: false
+      - run: echo "$PWD/exiftool" >> "$GITHUB_PATH"
+      - run: exiftool -ver
+      - run: python3 -m unittest discover -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # a tar keeps photo executable, which the artifact zip alone would not
+      - run: tar -czf camera-pipeline.tar.gz photo config.example.json README.md SPEC.md LICENSE
+      - name: Check the package runs
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf camera-pipeline.tar.gz -C "$RUNNER_TEMP/package"
+          "$RUNNER_TEMP/package/photo" --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: camera-pipeline-${{ github.sha }}
+          path: camera-pipeline.tar.gz
+          if-no-files-found: error
