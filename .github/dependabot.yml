@@ -4,3 +4,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7  # let a new release prove itself first
+    groups:
+      all:
+        patterns: ["*"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
